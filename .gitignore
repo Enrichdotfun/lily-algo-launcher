@@ -1,0 +1,9 @@
+node_modules
+dist
+.secrets
+*.tsbuildinfo
+.vercel
+.video
+.DS_Store
+
+saved-flows
