@@ -4,7 +4,7 @@
 
 **A visual, node-based studio for designing and executing multi-wallet pump.fun launch strategies — with a 100% on-chain-accurate bonding-curve simulator.**
 
-Design a launch the way you'd wire a flow in Figma: drop wallets on a canvas, connect buys, rotations, and timed sells, watch a live bonding-curve chart update as you build, then execute the exact choreography on-chain.
+Lay out a launch on a visual canvas: place wallets as nodes, connect them with buys, rotations, and timed sells, watch a live bonding-curve chart update as you build, then execute the exact choreography on-chain.
 
 </div>
 
@@ -51,7 +51,7 @@ All execution, funding, and key-handling code is gated behind `import.meta.env.D
 
 ## Features
 
-- **Node-based canvas** — marquee/box select, multi-select, group move, copy/paste/duplicate, delete, undo/redo, pan/zoom, minimap. A familiar Figma-style editing model.
+- **Node-based canvas** — marquee/box select, multi-select, group move, copy/paste/duplicate, delete, undo/redo, pan/zoom, minimap: a complete visual-editor interaction model.
 - **Bonding-curve simulator** — graph → live tape → candles, derived from a faithful pump.fun curve implementation.
 - **Strategy primitives** — dev buy, follow buys (with per-buy wait times), rotation relays, and timed percentage sells.
 - **Creator reward modes** — `creator`, `wallet`, `github`, `charity`, and `split` (multi-shareholder) routing.
