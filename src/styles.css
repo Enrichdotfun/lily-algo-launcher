@@ -395,13 +395,45 @@ label.lbl {
 .pg-step-flag { font-size: 12px; }
 
 .pg-inspector { position: absolute; left: 12px; bottom: 12px; width: 320px; z-index: 20; border-radius: 14px; }
-.pg-hint {
-  position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
-  pointer-events: none; z-index: 5; white-space: nowrap;
-  background: var(--panel); border: 1px solid var(--line); box-shadow: var(--shadow-sm);
-  border-radius: 999px; padding: 7px 16px; color: var(--muted); font-size: 12px; font-weight: 600;
+/* left tool rail (Figma-style) */
+.pg-tools {
+  position: absolute; left: 14px; top: 50%; transform: translateY(-50%); z-index: 6;
+  display: flex; flex-direction: column; gap: 2px; padding: 5px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-sm);
 }
-.pg-hint b { color: var(--gold-2); font-weight: 800; }
+.pg-tools button {
+  width: 34px; height: 34px; display: grid; place-items: center; cursor: pointer;
+  background: transparent; border: none; border-radius: 9px; color: var(--muted);
+}
+.pg-tools button:hover { background: rgba(40, 30, 15, 0.07); color: var(--ink); }
+.pg-tools button.on { background: var(--ink); color: #f7f2e7; }
+.pg-tools-sep { height: 1px; margin: 3px 5px; background: var(--line); }
+
+/* tool-driven cursors on the canvas */
+.tool-hand .react-flow__pane { cursor: grab; }
+.tool-hand .react-flow__pane:active { cursor: grabbing; }
+.tool-select .react-flow__pane { cursor: crosshair; }
+
+/* collapsible help panel */
+.pg-help {
+  position: absolute; left: 14px; bottom: 14px; z-index: 6; width: 290px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-sm); overflow: hidden;
+}
+.pg-help-head {
+  display: flex; align-items: center; justify-content: space-between; padding: 8px 10px 8px 14px;
+  border-bottom: 1px solid var(--line); font-size: 12px; font-weight: 800; color: var(--ink);
+}
+.pg-help-body { padding: 10px 14px; }
+.pg-help-body p { margin: 0 0 7px; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.pg-help-body p:last-child { margin-bottom: 0; }
+.pg-help-body b { color: var(--gold-2); font-weight: 800; }
+.pg-help-fab {
+  position: absolute; left: 14px; bottom: 14px; z-index: 6; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 7px; padding: 9px 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 999px; box-shadow: var(--shadow-sm);
+  font-size: 12px; font-weight: 800; color: var(--ink);
+}
+.pg-help-fab:hover { background: rgba(40, 30, 15, 0.04); }
 .connect-toast {
   position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 30;
   background: #d9544a; color: #fff; font-size: 12px; font-weight: 700;

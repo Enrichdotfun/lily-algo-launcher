@@ -23,7 +23,10 @@ import {
   type SimCandle,
 } from "@/lib/pumpSimulationMath";
 import type { SimChartMarker } from "@/components/SimChartPanel";
+import { feeBpsForMarketCapSol, type FeeSchedule } from "@/lib/pumpFees";
 
+// Genesis-tier defaults (verified bit-exact with the SDK). Used when no live fee
+// schedule is supplied; otherwise fees are resolved per-trade by market cap.
 export const PROTOCOL_FEE_BPS = 95;
 export const CREATOR_FEE_BPS = 30;
 export const DEFAULT_GAP_MS = 1000;
@@ -138,6 +141,7 @@ type Ctx = {
   solUsd: number;
   totalIn: number;
   totalOut: number;
+  feeSchedule: FeeSchedule | null;
 };
 
 function recordPrint(
@@ -168,12 +172,13 @@ function doBuy(ctx: Ctx, walletId: string, sol: number, ts: number, label: strin
   const ledger = ctx.ledgers.get(walletId);
   if (!ledger) return;
   if (!(sol > 0)) return;
+  const fee = feeBpsForMarketCapSol(ctx.feeSchedule, marketCapSolFromState(ctx.state));
   const exec = executePumpTradeIntent(ctx.state, {
     side: "buy",
     sol,
     buySolMode: "wallet-gross",
-    protocolFeeBps: PROTOCOL_FEE_BPS,
-    creatorFeeBps: CREATOR_FEE_BPS,
+    protocolFeeBps: fee.protocolBps,
+    creatorFeeBps: fee.creatorBps,
   });
   const walletSol = lamportsToSol(exec.walletSolLamports);
   const curveSol = lamportsToSol(exec.curveSolLamports);
@@ -204,11 +209,12 @@ function doSell(ctx: Ctx, walletId: string, pct: number, ts: number, label: stri
     ctx.errors.push(`${label}: ${shortId(walletId)} has nothing to sell`);
     return;
   }
+  const fee = feeBpsForMarketCapSol(ctx.feeSchedule, marketCapSolFromState(ctx.state));
   const exec = executePumpTradeIntent(ctx.state, {
     side: "sell",
     tokenAmount: tokensToSell,
-    protocolFeeBps: PROTOCOL_FEE_BPS,
-    creatorFeeBps: CREATOR_FEE_BPS,
+    protocolFeeBps: fee.protocolBps,
+    creatorFeeBps: fee.creatorBps,
   });
   const walletSol = lamportsToSol(exec.walletSolLamports);
   const curveSol = lamportsToSol(exec.curveSolLamports);
@@ -231,7 +237,7 @@ function shortId(id: string): string {
  * Deterministically simulate a whole choreography. Pure: same input -> same
  * output. Re-run on every edit to drive the live chart + ledgers.
  */
-export function simulate(choreo: Choreography): SimResult {
+export function simulate(choreo: Choreography, feeSchedule: FeeSchedule | null = null): SimResult {
   const ctx: Ctx = {
     state: createInitialPumpState(),
     ledgers: new Map(choreo.wallets.map((w) => [w.id, emptyLedger(w)])),
@@ -241,6 +247,7 @@ export function simulate(choreo: Choreography): SimResult {
     solUsd: choreo.solUsd > 0 ? choreo.solUsd : 0,
     totalIn: 0,
     totalOut: 0,
+    feeSchedule,
   };
 
   // Dev buy lives in a synthetic "creator" ledger so it has somewhere to land.

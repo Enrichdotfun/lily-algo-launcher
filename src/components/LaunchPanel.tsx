@@ -121,6 +121,9 @@ export function LaunchPanel({
             <div><label className="lbl">Slippage %</label><input className="field" type="number" min="0" max="100" value={L.slippage} onChange={(e) => patch((l) => { l.slippage = Math.max(0, Math.min(100, Number(e.target.value) || 0)); })} /></div>
             <div><label className="lbl">Priority (SOL)</label><input className="field" type="number" min="0" step="0.0001" value={L.priorityFee} onChange={(e) => patch((l) => { l.priorityFee = Math.max(0, Number(e.target.value) || 0); })} /></div>
           </div>
+          {graph.edges.some((e) => e.bundleId) && (
+            <div className="small muted" style={{ marginTop: 8 }}>⛓ Bundled launch — <b>{graph.wallets.find((w) => w.id === (L.devWalletId || graph.wallets[0]?.id))?.label ?? "the dev wallet"}</b> pays the Jito tip (no separate tip wallet). Works with a 0-SOL dev buy.</div>
+          )}
 
           {(blockIssues.length > 0 || warnIssues.length > 0) && (
             <div className="audit" style={{ marginTop: 12 }}>

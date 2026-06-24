@@ -7,12 +7,17 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
-    "server": "tsx server/local-server.ts",
+    "server": "tsx --env-file-if-exists=.env.local server/local-server.ts",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "typecheck:server": "tsc -p tsconfig.server.json",
-    "check": "tsc --noEmit && tsc -p tsconfig.server.json && tsx scripts/audit.ts",
+    "check": "tsc --noEmit && tsc -p tsconfig.server.json && tsc -p tsconfig.test.json && tsx scripts/audit.ts && tsx --test tests/*.test.ts",
     "audit": "tsx scripts/audit.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "encrypt-keystore": "tsx --env-file-if-exists=.env.local scripts/encrypt-keystore.ts",
+    "fund": "tsx --env-file-if-exists=.env.local scripts/fund.ts",
+    "recover": "tsx --env-file-if-exists=.env.local scripts/recover.ts",
+    "resume-smoketest": "tsx --env-file-if-exists=.env.local scripts/resume-smoketest.ts",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {

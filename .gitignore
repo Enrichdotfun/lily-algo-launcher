@@ -1,6 +1,9 @@
 node_modules
 dist
 .secrets
+.env
+.env.*
+!.env.example
 *.tsbuildinfo
 .vercel
 .video
