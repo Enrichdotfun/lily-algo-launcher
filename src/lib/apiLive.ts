@@ -15,6 +15,7 @@ export const apiLive = {
   fund: (fromId: string, transfers: { toId: string; sol: number }[]) =>
     j<FundResult>("/api/wallets/fund", jsonPost({ fromId, transfers })),
   exportWallets: () => j<{ updatedAt: string; wallets: unknown[] }>("/api/wallets/export", jsonPost({})),
+  recover: (mainId: string) => j<{ rows: { wallet: string; soldBags: number; sweptSol: number; error?: string }[]; totalSwept: number; mainBefore: number; mainAfter: number; bagsSold: number }>("/api/wallets/recover", jsonPost({ mainId })),
   importKey: async (secretKey: string): Promise<{ created: RealWallet[]; duplicate?: boolean }> => {
     const res = await fetch("/api/wallets/import", jsonPost({ secretKey }));
     const body = await res.json().catch(() => ({ error: "import failed" }));

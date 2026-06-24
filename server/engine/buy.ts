@@ -13,6 +13,7 @@ import {
   PUMP_SDK,
 } from '@pump-fun/pump-sdk'
 import {
+  getAssociatedTokenAddressSync,
   NATIVE_MINT,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
@@ -59,6 +60,7 @@ export async function buyPumpSolToken({
   blockhash: bhIn,
   lastValidBlockHeight: lvbhIn,
   fast = false,
+  onSent,
 }: {
   rpcUrl: string
   mint: string
@@ -75,6 +77,9 @@ export async function buyPumpSolToken({
   blockhash?: string
   lastValidBlockHeight?: number
   fast?: boolean
+  // fires with the signature immediately after broadcast (before confirm) so the
+  // caller can persist what was actually sent — crash-recoverable mid-batch.
+  onSent?: (signature: string) => void
 }) {
   const connection = connIn ?? new Connection(rpcUrl, 'confirmed')
   const onlineSdk = new OnlinePumpSdk(connection)
@@ -86,7 +91,7 @@ export async function buyPumpSolToken({
   let state: Awaited<ReturnType<OnlinePumpSdk["fetchBuyState"]>> | undefined
   for (let i = 0; i < 7; i += 1) {
     try { state = await onlineSdk.fetchBuyState(mintKey, signer.publicKey, TOKEN_2022_PROGRAM_ID); break; }
-    catch (e) { if (i === 6) throw e; await new Promise((r) => setTimeout(r, fast ? 500 : 1300)); }
+    catch (e) { if (i === 6) throw e; const base = fast ? 400 : 1000; await new Promise((r) => setTimeout(r, base * (i + 1) + Math.random() * 250)); } // backoff + jitter
   }
   if (!state) throw new Error("Bonding curve not found after retries");
   const quoteMint = state.bondingCurve.quoteMint.equals(PublicKey.default) ? NATIVE_MINT : state.bondingCurve.quoteMint
@@ -116,7 +121,7 @@ export async function buyPumpSolToken({
   })
   const { blockhash, lastValidBlockHeight } = bhIn && lvbhIn
     ? { blockhash: bhIn, lastValidBlockHeight: lvbhIn }
-    : await connection.getLatestBlockhash('confirmed')
+    : await connection.getLatestBlockhash('processed')
   const tx = new VersionedTransaction(
     new TransactionMessage({
       payerKey: signer.publicKey,
@@ -127,21 +132,32 @@ export async function buyPumpSolToken({
       ],
     }).compileToV0Message(),
   )
+  // pre-buy token balance (ATA may not exist yet → 0) for a true on-chain fill check
+  const buyerAta = getAssociatedTokenAddressSync(mintKey, signer.publicKey, true, TOKEN_2022_PROGRAM_ID)
+  const preTok = await connection.getTokenAccountBalance(buyerAta, 'processed').then((b) => BigInt(b.value.amount)).catch(() => 0n)
+
   tx.sign([signer])
   const signature = txSignature(tx)
   await connection.sendRawTransaction(tx.serialize(), {
     skipPreflight: fast, // fast path skips the preflight simulation round-trip
     maxRetries: 3,
   })
+  onSent?.(signature) // persist-before-confirm: caller records the broadcast sig now
   try {
-    const confirmed = await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed')
+    const confirmed = await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'processed')
     if (confirmed.value.err) throw new Error(`Buy failed: ${JSON.stringify(confirmed.value.err)}`)
   } catch (err) {
     // blockhash can expire on a tx that actually landed — reconfirm before failing
     const st = await connection.getSignatureStatus(signature, { searchTransactionHistory: true }).catch(() => null)
     const v = st?.value
-    if (!(v && !v.err && (v.confirmationStatus === 'confirmed' || v.confirmationStatus === 'finalized'))) throw err
+    if (!(v && !v.err && (v.confirmationStatus === 'processed' || v.confirmationStatus === 'confirmed' || v.confirmationStatus === 'finalized'))) throw err
   }
+
+  // PHANTOM-FILL GUARD (buy side): confirm tokens actually ARRIVED on-chain. A reverted
+  // buy can transiently read as "confirmed" via signature status — never trust a fill we
+  // can't see in the balance. `verified` is true only when we positively saw the delta.
+  const postTok = await connection.getTokenAccountBalance(buyerAta, 'processed').then((b) => BigInt(b.value.amount)).catch(() => null)
+  if (postTok !== null && postTok <= preTok) throw new Error('Buy did not increase token balance (reverted / phantom fill)')
 
   return {
     mint: mintKey.toBase58(),
@@ -149,5 +165,6 @@ export async function buyPumpSolToken({
     solAmount,
     tokenAmountRaw: tokenAmount.toString(),
     signature,
+    verified: postTok !== null,
   }
 }

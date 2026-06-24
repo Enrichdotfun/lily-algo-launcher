@@ -17,6 +17,24 @@ accurate bonding-curve chart update as you build — then run the exact strategy
 
 ---
 
+> ## ⚠️ Before you start — bring your own keys & services
+>
+> The **Alpha** (on-chain) build runs against **your own** wallets, RPC, and Jito access. None of
+> this is bundled — you supply it. Create `.secrets/` (git-ignored) with:
+>
+> | File | What it is | Where to get it |
+> | --- | --- | --- |
+> | `.secrets/rpc-url.txt` | Your Solana RPC URL | **Helius** (or any mainnet RPC) — paid plan recommended for landing speed |
+> | `.secrets/jito-uuid.txt` | Your Jito Block Engine UUID | **Jito** — required for bundled launches |
+> | `.secrets/jito-tip-sol.txt` | Jito tip per launch (default `0.1`) | your call; 0.1◎ lands reliably |
+> | `.secrets/wallets.json` | Your encrypted wallet keystore | created by the app / `npm run encrypt-keystore` |
+> | `.secrets/pinata-jwt.txt` | (optional) Pinata JWT for metadata pinning | **Pinata** |
+>
+> Also copy `.env.example` → `.env.local` and set `LILY_KEYSTORE_PASSPHRASE` (encrypts your
+> wallets at rest — **lose it and you lose the wallets**). Everything in `.secrets/` and
+> `.env.local` is git-ignored and **never** committed. **Your keys, your funds, your RPC/Jito
+> accounts — this repo ships none of them.**
+
 ## Overview
 
 Lily Algo Launcher models a pump.fun launch as an editable graph. Every wallet is a node, and

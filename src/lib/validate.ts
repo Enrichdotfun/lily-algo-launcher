@@ -2,12 +2,12 @@
 // Model: a GREEN buy spine (one buy-out per node) plus optional DOTTED branches
 // per wallet (one rotate OR sell exit). Structural rules only — funding is on-chain.
 
-import { LAUNCH_NODE_ID, type EdgeKind, type FlowGraph, type GraphEdge, type SellNode } from "@/lib/graph";
+import { LAUNCH_NODE_ID, spineEdgeIds, type EdgeKind, type FlowGraph, type GraphEdge, type SellNode } from "@/lib/graph";
 import { resolveDevId } from "@/lib/fundNeeds";
 
 export type Severity = "ok" | "warn" | "block";
 export type Issue = { severity: "warn" | "block"; code: string; message: string; edgeId?: string; sellId?: string; bundleId?: string };
-export type BundleInfo = { bundleId: string; txCount: number; limit: number; atomic: boolean; splitInto: number; isLaunch: boolean };
+export type BundleInfo = { bundleId: string; txCount: number; limit: number; atomic: boolean; splitInto: number; isLaunch: boolean; buyers: number };
 export type Validation = {
   severity: Severity;
   issues: Issue[];
@@ -20,8 +20,7 @@ export type Validation = {
 
 const worse = (a: Severity, b: Severity): Severity =>
   a === "block" || b === "block" ? "block" : a === "warn" || b === "warn" ? "warn" : "ok";
-const BUNDLE_LIMIT = 5;
-const LAUNCH_BUYER_LIMIT = 4;
+const BUNDLE_LIMIT = 5; // Jito's hard cap: max 5 transactions per bundle
 
 /** Constrain how you draw a connection. A node may have ONE buy-out (green spine)
  *  and ONE dotted branch (rotate). Sells are created separately (not via connect). */
@@ -61,6 +60,8 @@ export function validateGraph(graph: FlowGraph): Validation {
   const byId = new Map(graph.wallets.map((w) => [w.id, w]));
   const isWallet = (id: string) => byId.has(id);
   const isEnabled = (id: string) => byId.get(id)?.enabled === true;
+  // Only the main buy spine can be a Jito bundle (one atomic slot, ≤5 tx).
+  const spine = spineEdgeIds(graph);
 
   const flag = (e: GraphEdge | null, severity: "warn" | "block", code: string, message: string, bundleId?: string) => {
     issues.push({ severity, code, message, edgeId: e?.id, bundleId });
@@ -86,6 +87,7 @@ export function validateGraph(graph: FlowGraph): Validation {
     else if (!isEnabled(e.target)) flag(e, "block", "target-off", "Target wallet is turned off");
 
     if (e.kind === "buy" && !(Number(e.sol) > 0)) flag(e, "block", "buy-amount", "Buy amount must be greater than 0");
+    if (e.kind === "buy" && e.bundleId && !spine.has(e.id)) flag(e, "block", "bundle-offspine", "Only the main spine can be a Jito bundle — a sub-branch buy runs as its own step", e.bundleId);
     if (e.kind === "rotate") {
       if (e.source === LAUNCH_NODE_ID) flag(e, "block", "rotate-from-launch", "Rotate needs a source wallet (not Launch)");
       else if (!isWallet(e.source)) flag(e, "block", "rotate-source-missing", "Rotate source doesn't exist");
@@ -155,13 +157,19 @@ export function validateGraph(graph: FlowGraph): Validation {
     if (seenBundles.has(bid)) for (const x of run) flag(x, "warn", "bundle-split", "This bundle isn't contiguous — it runs as separate slots, not one atomic bundle", bid);
     seenBundles.add(bid);
     const isLaunch = startIndex === 0;
-    const txCount = run.reduce((n, x) => n + (x.kind === "rotate" ? 3 : 1), 0);
-    const limit = isLaunch ? LAUNCH_BUYER_LIMIT : BUNDLE_LIMIT;
+    // A Jito bundle holds max 5 TRANSACTIONS. The launch bundle spends them on:
+    // create + dev buy (when >0) + buyers batched 2/tx (the tip rides an existing tx).
+    // Non-launch bundles count each buy=1 tx, rotate=3 tx.
+    const buyers = run.filter((x) => x.kind === "buy").length;
+    const txCount = isLaunch
+      ? 1 + ((Number(graph.devBuySol) || 0) > 0 ? 1 : 0) + Math.ceil(buyers / 2)
+      : run.reduce((n, x) => n + (x.kind === "rotate" ? 3 : 1), 0);
+    const limit = BUNDLE_LIMIT; // 5 — Jito's hard per-bundle transaction cap
     const atomic = txCount <= limit;
     const splitInto = Math.max(1, Math.ceil(txCount / limit));
-    bundles.push({ bundleId: bid, txCount, limit, atomic, splitInto, isLaunch });
+    bundles.push({ bundleId: bid, txCount, limit, atomic, splitInto, isLaunch, buyers });
     if (!atomic) for (const x of run) flag(x, "warn", "bundle-oversize",
-      `Bundle has ${txCount} tx (max ${limit}/slot) — auto-splits into ${splitInto}; only the first is atomic`, bid);
+      `Bundle needs ${txCount} tx — over Jito's ${limit}-tx limit. Remove ${isLaunch ? "buyers" : "steps"} so it fits one atomic bundle.`, bid);
   }
 
   // ---- creator double-buy guard ----

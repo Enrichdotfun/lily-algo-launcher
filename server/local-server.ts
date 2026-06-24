@@ -6,15 +6,18 @@
 // Run:  npm run server   (tsx server/local-server.ts, port 8899)
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { Connection, Keypair, PublicKey, LAMPORTS_PER_SOL, SystemProgram, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
+import { OnlinePumpSdk } from "@pump-fun/pump-sdk";
 import bs58 from "bs58";
 import { audit, executeLive, type ExecutePlan } from "./execute";
 import { JobStore } from "./jobs";
+import { readWalletsFile, writeWalletsFile } from "./keystore";
+import { recoverToMain } from "./recover";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const secretsDir = path.join(root, ".secrets");
@@ -31,18 +34,11 @@ type WalletRec = {
 };
 
 async function readWallets(): Promise<WalletRec[]> {
-  if (!existsSync(walletsPath)) return [];
-  try {
-    const parsed = JSON.parse(await readFile(walletsPath, "utf8")) as { wallets?: WalletRec[] };
-    return parsed.wallets ?? [];
-  } catch {
-    return [];
-  }
+  return readWalletsFile<WalletRec>(walletsPath);
 }
 
 async function writeWallets(wallets: WalletRec[]) {
-  await mkdir(secretsDir, { recursive: true });
-  await writeFile(walletsPath, JSON.stringify({ updatedAt: new Date().toISOString(), wallets }, null, 2));
+  await writeWalletsFile<WalletRec>(walletsPath, wallets);
 }
 
 async function rpcUrl(): Promise<string> {
@@ -57,6 +53,23 @@ async function rpcUrl(): Promise<string> {
 
 function publicWallet(w: WalletRec) {
   return { id: w.id, label: w.label, publicKey: w.publicKey, createdAt: w.createdAt };
+}
+
+// Live, on-chain pump.fun fee tiers for the simulator (read-only, no keys). Cached
+// 5 min — the schedule changes rarely. The sim looks up bps per trade by market cap;
+// without this (demo build) it falls back to the verified genesis tier.
+let feeScheduleCache: { v: unknown; at: number } | null = null;
+async function feeSchedule() {
+  if (feeScheduleCache && Date.now() - feeScheduleCache.at < 5 * 60_000) return feeScheduleCache.v;
+  const sdk = new OnlinePumpSdk(new Connection(await rpcUrl(), "confirmed"));
+  const [global, feeConfig] = await Promise.all([sdk.fetchGlobal(), sdk.fetchFeeConfig().catch(() => null)]);
+  const bn = (x: unknown) => Number((x as { toString(): string }).toString());
+  const tiers = ((feeConfig?.feeTiers ?? []) as Array<{ marketCapLamportsThreshold: unknown; fees: { protocolFeeBps: unknown; creatorFeeBps: unknown } }>)
+    .map((t) => ({ thresholdSol: bn(t.marketCapLamportsThreshold) / LAMPORTS_PER_SOL, protocolBps: bn(t.fees.protocolFeeBps), creatorBps: bn(t.fees.creatorFeeBps) }))
+    .sort((a, b) => a.thresholdSol - b.thresholdSol);
+  const v = { tiers, fallbackProtocolBps: bn(global.feeBasisPoints), fallbackCreatorBps: bn(global.creatorFeeBasisPoints) };
+  feeScheduleCache = { v, at: Date.now() };
+  return v;
 }
 
 async function status() {
@@ -239,6 +252,7 @@ createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
   try {
     if (url.pathname === "/api/status" && req.method === "GET") return sendJson(res, 200, await status(), origin);
+    if (url.pathname === "/api/fee-schedule" && req.method === "GET") return sendJson(res, 200, await feeSchedule(), origin);
     if (url.pathname === "/api/wallets" && req.method === "GET") return sendJson(res, 200, await listWallets(), origin);
     if (url.pathname === "/api/wallets/create" && req.method === "POST") return sendJson(res, 200, await createWallets(await readBody(req)), origin);
     if (url.pathname === "/api/wallets/import" && req.method === "POST") {
@@ -252,6 +266,10 @@ createServer(async (req, res) => {
       catch (e) { return sendJson(res, 400, { error: e instanceof Error ? e.message : "fund failed" }, origin); }
     }
     if (url.pathname === "/api/wallets/export" && req.method === "POST") return sendJson(res, 200, await exportWallets(), origin);
+    if (url.pathname === "/api/wallets/recover" && req.method === "POST") {
+      try { const b = await readBody<{ mainId?: string }>(req); return sendJson(res, 200, await recoverToMain(new Connection(await rpcUrl(), "confirmed"), await readWallets(), b.mainId), origin); }
+      catch (e) { return sendJson(res, 400, { error: e instanceof Error ? e.message : "recover failed" }, origin); }
+    }
     // poll a live job: GET /api/execute/<jobId>
     if (url.pathname.startsWith("/api/execute/") && req.method === "GET") {
       const id = url.pathname.slice("/api/execute/".length);
@@ -278,22 +296,38 @@ createServer(async (req, res) => {
       return sendJson(res, 200, { launches }, origin);
     }
     if (url.pathname === "/api/execute" && req.method === "POST") {
-      const body = await readBody<{ plan?: ExecutePlan; mode?: "audit" | "live"; idempotencyKey?: string }>(req);
+      const body = await readBody<{ plan?: ExecutePlan; mode?: "audit" | "live"; idempotencyKey?: string; resume?: boolean }>(req);
       if (!body.plan) return sendJson(res, 400, { error: "missing plan" }, origin);
       // audit (dry-run) is fast + spends nothing → stay synchronous
       if (body.mode !== "live") return sendJson(res, 200, await audit(body.plan), origin);
-      // live → idempotent async job (survives a dropped socket; same key never double-launches)
+      // live → idempotent async job (survives a dropped socket AND a restart; same key never double-launches)
+      await jobs.hydrate(); // ensure disk-persisted keys are loaded before we dedupe (no-op after first call)
+      const plan = body.plan;
       if (body.idempotencyKey) {
         const existing = jobs.findByKey(body.idempotencyKey);
+        // RESUME: an interrupted run can be continued (same key + resume:true). It skips
+        // the launch (coin already created) and re-does only what's not yet on-chain.
+        if (existing && existing.status === "interrupted" && body.resume) {
+          if (!existing.checkpoint?.mint) return sendJson(res, 409, { error: "cannot resume: no mint checkpoint (launch may not have landed) — verify on-chain, then start a fresh run" }, origin);
+          if (liveBusy) return sendJson(res, 409, { error: "a live execution is already running" }, origin);
+          liveBusy = true;
+          const rid = existing.id;
+          const resumeMint = existing.checkpoint.mint;
+          jobs.resume(rid);
+          void executeLive(plan, (e) => jobs.append(rid, e), { resume: { mint: resumeMint, done: existing.checkpoint.done ?? [], spentSol: existing.checkpoint.spentSol }, onCheckpoint: (p) => jobs.checkpoint(rid, p) })
+            .then((r) => jobs.finish(rid, "done", r))
+            .catch((e) => jobs.finish(rid, "failed", undefined, e instanceof Error ? e.message : "failed"))
+            .finally(() => { liveBusy = false; });
+          return sendJson(res, 200, { jobId: rid, status: "running", resumed: true }, origin);
+        }
         if (existing) return sendJson(res, 200, { jobId: existing.id, status: existing.status, deduped: true }, origin);
       }
       if (liveBusy) return sendJson(res, 409, { error: "a live execution is already running" }, origin);
       liveBusy = true;
       const id = randomUUID();
-      const plan = body.plan;
       jobs.create(id, body.idempotencyKey);
       // fire-and-forget: progress + result persist to disk; client polls GET /api/execute/:id
-      void executeLive(plan, (e) => jobs.append(id, e))
+      void executeLive(plan, (e) => jobs.append(id, e), { onCheckpoint: (p) => jobs.checkpoint(id, p) })
         .then((r) => jobs.finish(id, "done", r))
         .catch((e) => jobs.finish(id, "failed", undefined, e instanceof Error ? e.message : "failed"))
         .finally(() => { liveBusy = false; });
@@ -307,4 +341,9 @@ createServer(async (req, res) => {
   }
 }).listen(port, "127.0.0.1", () => {
   console.log(`Lily Algo Launcher backend: http://127.0.0.1:${port} (local-only, CSRF-guarded)`);
+  // Rehydrate the durable job store so idempotency + dedupe survive this restart,
+  // and flag any run orphaned by the previous process as "interrupted".
+  void jobs.hydrate().then(({ loaded, interrupted }) => {
+    if (loaded) console.log(`  job store: ${loaded} jobs loaded${interrupted ? `, ${interrupted} interrupted (reconcile on-chain before retry)` : ""}`);
+  });
 });

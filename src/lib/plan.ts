@@ -37,7 +37,12 @@ export function buildPlan(graph: FlowGraph): ExecutePlan {
   const sells: PlanSell[] = graph.sells
     .filter((s) => enabled.has(s.walletId) && s.pct > 0)
     .map((s) => ({ walletId: s.walletId, trigger: s.trigger, value: s.value, pct: s.pct }));
+  const devId = resolveDevId(graph);
+  // The ⛓ launch bundle should ACTUALLY Jito-bundle (atomic, one slot) — drive useJito
+  // from whether the first step is a bundle, not a never-set flag. Without this the
+  // "bundle" silently ran in normal/sequential mode (txns across 6 slots).
+  const firstIsBundle = steps[0]?.sendMode === "bundle" && steps[0].actions.some((a) => a.kind === "buy" && a.walletId !== devId);
   // pin the resolved dev wallet so the server signs the launch with the exact
   // wallet the client funded (no "first wallet" vs "first buyer" divergence)
-  return { launch: { ...graph.launch, devWalletId: resolveDevId(graph), devBuySol: graph.devBuySol }, steps, sells };
+  return { launch: { ...graph.launch, useJito: graph.launch.useJito || firstIsBundle, devWalletId: devId, devBuySol: graph.devBuySol }, steps, sells };
 }

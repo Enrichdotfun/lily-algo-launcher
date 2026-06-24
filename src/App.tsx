@@ -8,6 +8,7 @@ import { IntroModal } from "@/components/IntroModal";
 import { LiveTape } from "@/components/LiveTape";
 import { uid, type WalletLedger } from "@/lib/choreography";
 import { makeSampleGraph, normalizeLoadedGraph, runGraph, type FlowGraph } from "@/lib/graph";
+import { fetchFeeSchedule, type FeeSchedule } from "@/lib/pumpFees";
 import { useBackend } from "@/lib/useBackend";
 import { validateGraph } from "@/lib/validate";
 import { walletFundNeeds } from "@/lib/fundNeeds";
@@ -40,8 +41,10 @@ export function App() {
       }
       return next;
     });
-  const undo = () => { const prev = histPast.current.pop(); if (prev === undefined) return; histFuture.current.push(graph); setGraph(prev); };
-  const redo = () => { const nxt = histFuture.current.pop(); if (nxt === undefined) return; histPast.current.push(graph); setGraph(nxt); };
+  // Read the LATEST committed state via the functional updater (not a stale `graph`
+  // closure) so rapid ⌘Z/⌘Y and background edits can't corrupt the history stack.
+  const undo = () => { const prev = histPast.current.pop(); if (prev === undefined) return; setGraph((cur) => { histFuture.current.push(cur); return prev; }); };
+  const redo = () => { const nxt = histFuture.current.pop(); if (nxt === undefined) return; setGraph((cur) => { histPast.current.push(cur); return nxt; }); };
 
   const backend = useBackend(update);
 
@@ -80,6 +83,16 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Live, on-chain fee tiers for the sim (alpha only — needs the local backend). In
+  // the demo build the fetch returns null and the sim falls back to the genesis tier.
+  const [feeSchedule, setFeeSchedule] = useState<FeeSchedule | null>(null);
+  useEffect(() => {
+    if (!import.meta.env.DEV || mode !== "alpha") return;
+    let alive = true;
+    void fetchFeeSchedule().then((s) => { if (alive) setFeeSchedule(s); });
+    return () => { alive = false; };
+  }, [mode]);
+
   // On the Alpha page, load the REAL backend wallets (replace the demo/sim sample)
   // so what you see + copy are real keypairs/addresses, not placeholders.
   const alphaSyncedRef = useRef(false);
@@ -99,15 +112,15 @@ export function App() {
       const needs = walletFundNeeds(prev); // SAME formula the dry-run audit uses
       let changed = false;
       const wallets = prev.wallets.map((w) => {
-        const need = Math.round((needs.get(w.id) ?? 0) * 1000) / 1000;
+        const need = Math.round((needs.get(w.id) ?? 0) * 1000) / 1000; // ALWAYS auto-track the need
         if (Math.abs((w.fundingSol ?? 0) - need) > 1e-9) { changed = true; return { ...w, fundingSol: need }; }
         return w;
       });
       return changed ? { ...prev, wallets } : prev;
     });
-  }, [graph.edges, graph.devBuySol, graph.launch.devWalletId, graph.wallets.length]);
+  }, [graph.edges, graph.devBuySol, graph.launch.devWalletId, graph.launch.priorityFee, graph.wallets.length]);
 
-  const sim = useMemo(() => runGraph(graph), [graph]);
+  const sim = useMemo(() => runGraph(graph, feeSchedule), [graph, feeSchedule]);
   const validation = useMemo(() => validateGraph(graph), [graph]);
   const blocks = validation.issues.filter((i) => i.severity === "block").length;
 
@@ -133,10 +146,14 @@ export function App() {
     a.click();
     URL.revokeObjectURL(a.href);
   }
+  // Replace the whole graph (load/reset) — clear undo history so ⌘Z can't jump back to
+  // the previous, now-discarded graph.
+  const replaceGraph = (g: FlowGraph) => { histPast.current = []; histFuture.current = []; setGraph(g); };
+
   function load(file: File) {
     file.text().then((t) => {
       try {
-        setGraph(normalizeLoadedGraph(JSON.parse(t), graph.solUsd));
+        replaceGraph(normalizeLoadedGraph(JSON.parse(t), graph.solUsd));
       } catch { alert("That file isn't a valid Lily score."); }
     }).catch(() => alert("Couldn't read that file."));
   }
@@ -182,7 +199,7 @@ export function App() {
           <button className="btn btn-sm btn-ghost" title="Redo (⌘⇧Z)" onClick={redo}><Redo2 size={12} /></button>
           <button className="btn btn-sm" onClick={save}><Download size={12} /> Save</button>
           <button className="btn btn-sm" onClick={() => fileRef.current?.click()}><Upload size={12} /> Load</button>
-          <button className="btn btn-sm btn-ghost" title="Reset to sample" onClick={() => setGraph(makeSampleGraph())}><RotateCcw size={12} /></button>
+          <button className="btn btn-sm btn-ghost" title="Reset to sample" onClick={() => replaceGraph(makeSampleGraph())}><RotateCcw size={12} /></button>
           <input ref={fileRef} type="file" accept="application/json" hidden
             onChange={(e) => { const f = e.target.files?.[0]; if (f) load(f); e.target.value = ""; }} />
         </div>

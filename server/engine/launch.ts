@@ -248,7 +248,7 @@ function sleep(ms: number) {
 async function fetchBuyStateRetry(sdk: OnlinePumpSdk, mint: PublicKey, user: PublicKey, tries = 7) {
   let lastErr: unknown
   for (let i = 0; i < tries; i += 1) {
-    try { return await sdk.fetchBuyState(mint, user) } catch (e) { lastErr = e; await sleep(1300) }
+    try { return await sdk.fetchBuyState(mint, user, TOKEN_2022_PROGRAM_ID) } catch (e) { lastErr = e; await sleep(1300) } // Token-2022: correct ATA lookup, no redundant create
   }
   throw lastErr
 }
@@ -420,7 +420,11 @@ async function jitoTipIx(payer: PublicKey, jitoUuid: string, tipSol: number): Pr
   const cacheKey = jitoUuid.trim()
   let accounts = jitoTipAccountsByUuid.get(cacheKey)
   if (!accounts?.length) {
-    accounts = await jitoBundleRpc<string[]>('getTipAccounts', [], jitoUuid, 'getTipAccounts')
+    // getTipAccounts is canonically a JSON-RPC method on /api/v1/bundles; some proxies
+    // also expose it at /api/v1/getTipAccounts. Try canonical first, then fall back, so
+    // a tip-account fetch can't silently fail every bundled launch (audit MEDIUM).
+    accounts = await jitoBundleRpc<string[]>('getTipAccounts', [], jitoUuid, 'bundles')
+      .catch(() => jitoBundleRpc<string[]>('getTipAccounts', [], jitoUuid, 'getTipAccounts'))
     jitoTipAccountsByUuid.set(cacheKey, accounts)
   }
   const tipAccount = new PublicKey(accounts[Math.floor(Math.random() * accounts.length)])
@@ -571,15 +575,17 @@ async function verifyBundleOnChain(
 ) {
   const started = Date.now()
   while (Date.now() - started < 45_000) {
+    // 'processed' detects the landing ~1-2 slots sooner than 'confirmed' → the create
+    // step returns fast once the bundle lands (was the slow part).
     const [mintInfo, statuses] = await Promise.all([
-      connection.getAccountInfo(mint, 'confirmed'),
+      connection.getAccountInfo(mint, 'processed'),
       connection.getSignatureStatuses(signatures, { searchTransactionHistory: true }),
     ])
     const failed = statuses.value.find((status) => status?.err)
     if (failed?.err) throw new Error(`Bundle transaction failed on-chain: ${JSON.stringify(failed.err)}`)
-    const confirmed = statuses.value.filter((status) => status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized')
+    const confirmed = statuses.value.filter((status) => status?.confirmationStatus === 'processed' || status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized')
     if (mintInfo && confirmed.length === signatures.length) return
-    await sleep(1_500)
+    await sleep(500)
   }
   throw new Error('Bundle landed signal was seen, but mint/signatures were not confirmed by RPC yet')
 }
@@ -980,44 +986,36 @@ async function sendBundledLaunch({
   feeConfig: FeeConfig | null
   uri: string
 }): Promise<{ signature: string; bundleId: string; buySignatures: string[] }> {
-  const buyers = input.followBuyers
-    .filter((item) => Number.isFinite(item.amount) && item.amount > 0)
-    .slice(0, 4)
+  // Buyers fit the 5-tx Jito ceiling: 5 − (create + dev buy) tx, batched 2 buyers/tx.
+  const reservedTx = 1 + (input.devBuySol > 0 ? 1 : 0)
+  const maxBuyers = (MAX_JITO_BUNDLE_TXS - reservedTx) * 2 // 6 with a dev buy, 8 without
+  const allBuyers = input.followBuyers.filter((item) => Number.isFinite(item.amount) && item.amount > 0)
+  const buyers = allBuyers.slice(0, maxBuyers)
 
   if (!input.jitoUuid.trim()) throw new Error('Add Jito UUID for bundle')
   if (!params.quoteMint.equals(NATIVE_MINT)) throw new Error('Bundle v1 supports SOL pairs only')
   if (params.agent) throw new Error('Bundle v1 does not support agent launches')
   if (buyers.length === 0) throw new Error('Add bundler wallets')
-  if (buyers.length !== input.followBuyers.filter((item) => Number.isFinite(item.amount) && item.amount > 0).length) {
-    throw new Error('Jito bundle max 4 buyer wallets')
+  if (allBuyers.length > maxBuyers) {
+    throw new Error(`Jito bundle max ${maxBuyers} buyer wallets (5-tx limit${input.devBuySol > 0 ? " with a dev buy" : ""})`)
   }
-  if (buyQuoteAmount.eq(new BN(0))) throw new Error('Bundle needs dev buy')
-  const jitoTipPayer = input.jitoTipWallet ? keypair(input.jitoTipWallet) : devBuyer
-  const externalJitoTipPayer = !jitoTipPayer.publicKey.equals(devBuyer.publicKey)
+  // The DEV/creator wallet ALWAYS pays the Jito tip — no standalone tip wallet, no
+  // prefund dance. The tip rides the dev-buy tx when there's a dev buy, else the create
+  // tx (the dev signs both), so a 0-SOL dev buy bundles fine.
+  const hasDevBuy = buyQuoteAmount.gt(new BN(0))
+  // Fixed, generous default tip so the bundle lands on the FIRST attempt (0.1◎ is what
+  // reliably worked) — no congestion guessing, no slow non-landing retries. Held flat
+  // across retries (it already wins inclusion; retries just refresh the blockhash).
+  const baseTipSol = Math.max(Number.isFinite(input.jitoTipSol) ? input.jitoTipSol : 0, 0.1)
+  const maxTipLamports = Math.ceil(baseTipSol * LAMPORTS_PER_SOL)
   const devBalance = await connection.getBalance(devBuyer.publicKey, 'processed')
   const devFundingBufferSol = Number(input.jitoDevPrefundSol) > 0 ? Number(input.jitoDevPrefundSol) : 0.03
-  const requiredDevLamports = Math.ceil((input.devBuySol + devFundingBufferSol) * LAMPORTS_PER_SOL)
-  const minimumDevBalance = requiredDevLamports + (externalJitoTipPayer ? 0 : Math.ceil(input.jitoTipSol * LAMPORTS_PER_SOL))
-  const autoPrefundLamports = externalJitoTipPayer ? Math.max(0, requiredDevLamports - devBalance) : 0
-  const prefundLamports = autoPrefundLamports
-  if (devBalance + prefundLamports < minimumDevBalance) {
-    throw new Error(`Dev wallet needs at least ${(minimumDevBalance / LAMPORTS_PER_SOL).toFixed(3)} SOL for this bundle${externalJitoTipPayer ? ' dev buy/rent' : ' tip/dev buy/rent'}. Current: ${(devBalance / LAMPORTS_PER_SOL).toFixed(6)} SOL`)
-  }
-  if (externalJitoTipPayer) {
-    const tipBalance = await connection.getBalance(jitoTipPayer.publicKey, 'processed')
-    const minimumTipBalance = Math.ceil(input.jitoTipSol * LAMPORTS_PER_SOL) + prefundLamports + Math.ceil(0.002 * LAMPORTS_PER_SOL)
-    if (tipBalance < minimumTipBalance) {
-      throw new Error(`Jito tip wallet needs at least ${(minimumTipBalance / LAMPORTS_PER_SOL).toFixed(3)} SOL for tip/fees. Current: ${(tipBalance / LAMPORTS_PER_SOL).toFixed(6)} SOL`)
-    }
+  const minimumDevBalance = Math.ceil((input.devBuySol + devFundingBufferSol) * LAMPORTS_PER_SOL) + maxTipLamports
+  if (devBalance < minimumDevBalance) {
+    throw new Error(`Dev wallet needs at least ${(minimumDevBalance / LAMPORTS_PER_SOL).toFixed(3)} SOL for this bundle (create + dev buy + Jito tip). Current: ${(devBalance / LAMPORTS_PER_SOL).toFixed(6)} SOL`)
   }
 
-  const { blockhash } = await connection.getLatestBlockhash('processed')
-  const localCurve = newBondingCurve(global, params.quoteMint)
-  localCurve.creator = creator
-  localCurve.isCashbackCoin = params.cashback
-  localCurve.quoteMint = params.quoteMint
-
-  const txs: VersionedTransaction[] = []
+  // --- invariants (blockhash/tip-independent), built once and reused across retries ---
   const createIx = await PUMP_SDK.createV2Instruction({
     mint: mint.publicKey,
     name: input.name.trim(),
@@ -1029,32 +1027,10 @@ async function sendBundledLaunch({
     cashback: params.cashback,
     quoteMint: params.quoteForCreate,
   })
-  const createTx = buildTx(
-    signer.publicKey,
-    blockhash,
-    [createIx],
-    uniqueSigners([signer, mint, devBuyer]),
-    'bundle create tx',
-  )
-
-  const applyBuy = (quoteAmountValue: BN) =>
-    applyBuyToLocalCurve(global, feeConfig, localCurve, quoteAmountValue, params.quoteMint)
-
   const buildBuyIxs = async (buyer: Keypair, amountValue: BN, maxQuoteAmount: BN): Promise<TransactionInstruction[]> => {
-    const associatedUser = getAssociatedTokenAddressSync(
-      mint.publicKey,
-      buyer.publicKey,
-      true,
-      TOKEN_2022_PROGRAM_ID,
-    )
+    const associatedUser = getAssociatedTokenAddressSync(mint.publicKey, buyer.publicKey, true, TOKEN_2022_PROGRAM_ID)
     return [
-      createAssociatedTokenAccountIdempotentInstruction(
-        buyer.publicKey,
-        associatedUser,
-        buyer.publicKey,
-        mint.publicKey,
-        TOKEN_2022_PROGRAM_ID,
-      ),
+      createAssociatedTokenAccountIdempotentInstruction(buyer.publicKey, associatedUser, buyer.publicKey, mint.publicKey, TOKEN_2022_PROGRAM_ID),
       await PUMP_SDK.getBuyInstructionRaw({
         user: buyer.publicKey,
         mint: mint.publicKey,
@@ -1067,92 +1043,83 @@ async function sendBundledLaunch({
       }),
     ]
   }
-
-  const computedDevTokenAmount = applyBuy(buyQuoteAmount)
-  if (computedDevTokenAmount.eq(new BN(0)) || devTokenAmount.eq(new BN(0))) throw new Error('Bundle dev buy amount too small')
-  const devBuyIxs = await buildBuyIxs(devBuyer, computedDevTokenAmount, maxQuoteBeforeSdkSlippage)
-  if (!externalJitoTipPayer) {
-    devBuyIxs.push(await jitoTipIx(devBuyer.publicKey, input.jitoUuid, input.jitoTipSol))
-  }
-  const devBuyTx = buildTx(devBuyer.publicKey, blockhash, devBuyIxs, [devBuyer], 'bundle dev buy tx')
-  if (!input.fastMode) {
-    const createSimulation = await connection.simulateTransaction(createTx, {
-      sigVerify: false,
-      commitment: 'processed',
-    })
-    if (createSimulation.value.err) {
-      throw new Error(`Bundle TX1 simulation failed: ${JSON.stringify(createSimulation.value.err)} ${createSimulation.value.logs?.slice(-8).join(' | ') || ''}`)
-    }
-  }
-  if (externalJitoTipPayer) {
-    const tipAndPrefundIxs: TransactionInstruction[] = []
-    if (prefundLamports > 0) {
-      tipAndPrefundIxs.push(SystemProgram.transfer({
-        fromPubkey: jitoTipPayer.publicKey,
-        toPubkey: devBuyer.publicKey,
-        lamports: prefundLamports,
-      }))
-    }
-    tipAndPrefundIxs.push(await jitoTipIx(jitoTipPayer.publicKey, input.jitoUuid, input.jitoTipSol))
-    txs.push(buildTx(
-      jitoTipPayer.publicKey,
-      blockhash,
-      tipAndPrefundIxs,
-      [jitoTipPayer],
-      'bundle jito tip/prefund tx',
-    ))
-  }
-  txs.push(createTx, devBuyTx)
-
   const buyEntries = buyers.map((buyerInput) => {
-      const quoteAmountValue = quoteAmount(buyerInput.amount, params.quoteDecimals)
-      return {
-        signer: keypair(buyerInput.wallet),
-        quoteAmountValue,
-        maxQuoteAmount: quoteAmountForSlippage(quoteAmountValue, input.slippage),
-      }
-    }).filter((entry) => entry.quoteAmountValue.gt(new BN(0)))
-
+    const quoteAmountValue = quoteAmount(buyerInput.amount, params.quoteDecimals)
+    return { signer: keypair(buyerInput.wallet), quoteAmountValue, maxQuoteAmount: quoteAmountForSlippage(quoteAmountValue, input.slippage) }
+  }).filter((entry) => entry.quoteAmountValue.gt(new BN(0)))
   const buyBatches: Array<typeof buyEntries> = []
-  for (let i = 0; i < buyEntries.length; i += 2) {
-    buyBatches.push(buyEntries.slice(i, i + 2))
-  }
-  for (const batch of buyBatches) {
-    const instructions: TransactionInstruction[] = []
-    const signers: Keypair[] = []
-    for (const entry of batch) {
-      const tokenAmount = applyBuy(entry.quoteAmountValue)
-      if (tokenAmount.eq(new BN(0))) continue
-      const buyer = entry.signer
-      signers.push(buyer)
-      instructions.push(...await buildBuyIxs(buyer, tokenAmount, entry.maxQuoteAmount))
+  for (let i = 0; i < buyEntries.length; i += 2) buyBatches.push(buyEntries.slice(i, i + 2))
+
+  // Build the WHOLE bundle for a given blockhash + tip. A FRESH local curve each call so
+  // re-built buys quote identically on every retry attempt.
+  const buildBundle = async (blockhash: string, tipSol: number): Promise<{ txs: VersionedTransaction[]; createTx: VersionedTransaction; devBuyTx: VersionedTransaction | null }> => {
+    const localCurve = newBondingCurve(global, params.quoteMint)
+    localCurve.creator = creator
+    localCurve.isCashbackCoin = params.cashback
+    localCurve.quoteMint = params.quoteMint
+    const applyBuy = (q: BN) => applyBuyToLocalCurve(global, feeConfig, localCurve, q, params.quoteMint)
+    const txs: VersionedTransaction[] = []
+    // No dev buy → tip rides the create tx (dev signs it). Else it rides the dev buy.
+    const createIxs = hasDevBuy ? [createIx] : [createIx, await jitoTipIx(signer.publicKey, input.jitoUuid, tipSol)]
+    const createTx = buildTx(signer.publicKey, blockhash, createIxs, uniqueSigners([signer, mint, devBuyer]), 'bundle create tx')
+    let devBuyTx: VersionedTransaction | null = null
+    if (hasDevBuy) {
+      const computedDevTokenAmount = applyBuy(buyQuoteAmount)
+      if (computedDevTokenAmount.eq(new BN(0)) || devTokenAmount.eq(new BN(0))) throw new Error('Bundle dev buy amount too small')
+      const devBuyIxs = await buildBuyIxs(devBuyer, computedDevTokenAmount, maxQuoteBeforeSdkSlippage)
+      devBuyIxs.push(await jitoTipIx(devBuyer.publicKey, input.jitoUuid, tipSol))
+      devBuyTx = buildTx(devBuyer.publicKey, blockhash, devBuyIxs, [devBuyer], 'bundle dev buy tx')
     }
-    if (instructions.length > 0 && signers[0]) {
-      txs.push(buildTx(signers[0].publicKey, blockhash, instructions, uniqueSigners(signers), `bundle buyer tx ${txs.length + 1}`))
+    txs.push(createTx)
+    if (devBuyTx) txs.push(devBuyTx)
+    for (const batch of buyBatches) {
+      const instructions: TransactionInstruction[] = []
+      const signers: Keypair[] = []
+      for (const entry of batch) {
+        const tokenAmount = applyBuy(entry.quoteAmountValue)
+        if (tokenAmount.eq(new BN(0))) continue
+        signers.push(entry.signer)
+        instructions.push(...await buildBuyIxs(entry.signer, tokenAmount, entry.maxQuoteAmount))
+      }
+      if (instructions.length > 0 && signers[0]) txs.push(buildTx(signers[0].publicKey, blockhash, instructions, uniqueSigners(signers), `bundle buyer tx ${txs.length + 1}`))
     }
+    if (txs.length > MAX_JITO_BUNDLE_TXS) throw new Error('Jito bundle max 5 txs')
+    if (!input.fastMode) {
+      const sim = await connection.simulateTransaction(createTx, { sigVerify: false, commitment: 'processed' })
+      if (sim.value.err) throw new Error(`Bundle TX1 simulation failed: ${JSON.stringify(sim.value.err)} ${sim.value.logs?.slice(-8).join(' | ') || ''}`)
+      await simulateJitoBundle(input.rpcUrl, txs)
+    }
+    return { txs, createTx, devBuyTx }
   }
 
-  if (txs.length > MAX_JITO_BUNDLE_TXS) throw new Error('Jito bundle max 5 txs')
-  if (!input.fastMode) await simulateJitoBundle(input.rpcUrl, txs)
-  const bundleId = await sendJitoBundle(txs, input.jitoUuid, input.rpcUrl)
-  const signatures = txs.map(txSignature)
-  const createSignature = txSignature(createTx)
-  const buySignatures = [txSignature(devBuyTx), ...txs.slice(txs.indexOf(devBuyTx) + 1).map(txSignature)]
-  let stopJitoPoll = false
-  const jitoStatusPromise = pollJitoBundle(bundleId, input.jitoUuid, () => stopJitoPoll).catch((error) => error)
-  try {
-    await verifyBundleOnChain(connection, mint.publicKey, signatures)
-    stopJitoPoll = true
-  } catch (error) {
-    const jitoStatusError = await jitoStatusPromise
-    const jitoMessage = jitoStatusError instanceof Error ? ` Jito status: ${jitoStatusError.message}.` : ''
-    throw new Error(`Jito bundle ${bundleId} did not confirm on-chain.${jitoMessage} RPC verify: ${error instanceof Error ? error.message : 'unknown error'}`)
+  // A bundle is NOT guaranteed to land — it can lose the slot race and the blockhash goes
+  // stale (Jito reports "Invalid"). Retry up to 3× with a FRESH blockhash + an escalating
+  // tip so a transient drop self-heals instead of failing the launch. The tip is only paid
+  // on the attempt that actually lands, so retries don't stack cost.
+  const ATTEMPTS = 3
+  let lastError: Error | null = null
+  for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
+    const tipSol = baseTipSol // flat 0.1◎ — lands first try; retries only refresh the blockhash
+    const { blockhash } = await connection.getLatestBlockhash('processed')
+    const { txs, createTx, devBuyTx } = await buildBundle(blockhash, tipSol)
+    const bundleId = await sendJitoBundle(txs, input.jitoUuid, input.rpcUrl)
+    const signatures = txs.map(txSignature)
+    let stopJitoPoll = false
+    const jitoStatusPromise = pollJitoBundle(bundleId, input.jitoUuid, () => stopJitoPoll).catch((error) => error)
+    try {
+      await verifyBundleOnChain(connection, mint.publicKey, signatures)
+      stopJitoPoll = true
+      const buyerTxs = txs.filter((t) => t !== createTx && t !== devBuyTx)
+      const buySignatures = [...(devBuyTx ? [txSignature(devBuyTx)] : []), ...buyerTxs.map(txSignature)]
+      return { signature: txSignature(createTx), bundleId, buySignatures }
+    } catch (error) {
+      stopJitoPoll = true
+      const jitoStatusError = await jitoStatusPromise
+      const jitoMessage = jitoStatusError instanceof Error ? ` Jito status: ${jitoStatusError.message}.` : ''
+      lastError = new Error(`Jito bundle ${bundleId} did not land (attempt ${attempt + 1}/${ATTEMPTS}, tip ${tipSol.toFixed(4)}◎).${jitoMessage} RPC verify: ${error instanceof Error ? error.message : 'unknown error'}`)
+    }
   }
-  return {
-    signature: createSignature,
-    bundleId,
-    buySignatures,
-  }
+  throw lastError ?? new Error('Jito bundle did not land after retries')
 }
 
 export async function launchToken(input: LaunchInput): Promise<LaunchResult> {
@@ -1393,7 +1360,7 @@ export async function launchToken(input: LaunchInput): Promise<LaunchResult> {
     const buyer = keypair(buyerInput.wallet)
     const buyerQuoteAmount = quoteAmount(buyerInput.amount, params.quoteDecimals)
     if (buyerQuoteAmount.eq(new BN(0))) continue
-    const state = await onlineSdk.fetchBuyState(mint.publicKey, buyer.publicKey)
+    const state = await onlineSdk.fetchBuyState(mint.publicKey, buyer.publicKey, TOKEN_2022_PROGRAM_ID)
     const buyerTokenAmount = getBuyTokenAmountFromSolAmount({
       global,
       feeConfig,

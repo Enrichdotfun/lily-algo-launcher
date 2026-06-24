@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Copy, Download, Plus, Power, RefreshCw, Trash2, Wallet as WalletIcon } from "lucide-react";
 import { remainingPct, uid, type WalletLedger } from "@/lib/choreography";
 import { walletLayoutPos, type FlowGraph, type GraphWallet } from "@/lib/graph";
-import { resolveDevId } from "@/lib/fundNeeds";
+import { resolveDevId, walletFundNeeds } from "@/lib/fundNeeds";
 import type { Backend } from "@/lib/useBackend";
 import type { RealBalance } from "@/lib/api";
 
@@ -60,27 +60,50 @@ export function WalletsButton({
     try { await backend.importReal(key); setPk(""); } catch (e) { setErr(e instanceof Error ? e.message : "import failed"); } finally { setBusy(false); }
   }
   // ---- funding (live) ----
+  // ONE live source of truth for "how much each wallet needs" — the exact dry-run need,
+  // recomputed from the graph (never a stale stored field), so the Wallets tab and the
+  // launch always agree. Each wallet shows ready/short against its LIVE balance.
+  const needs = walletFundNeeds(graph);
+  const balOf = (id: string) => backend.balances.get(id)?.sol ?? 0;
   const devWallet = graph.wallets.find((w) => w.id === resolveDevId(graph)) ?? graph.wallets[0];
-  const mainBal = devWallet ? backend.balances.get(devWallet.id)?.sol ?? 0 : 0;
-  const fundTargets = graph.wallets.filter((w) => devWallet && w.id !== devWallet.id && w.fundingSol > 0);
-  const fundedCount = fundTargets.filter((w) => (backend.balances.get(w.id)?.sol ?? 0) + 1e-9 >= w.fundingSol).length;
+  const mainBal = devWallet ? balOf(devWallet.id) : 0;
+  const need = (w: GraphWallet) => Math.round((needs.get(w.id) ?? 0) * 1000) / 1000;
+  const shortOf = (w: GraphWallet) => Math.max(0, need(w) - balOf(w.id));
+  const fundTargets = graph.wallets.filter((w) => devWallet && w.id !== devWallet.id && need(w) > 0);
+  const fundedCount = fundTargets.filter((w) => shortOf(w) <= 0.0005).length;
+  const totalToAdd = fundTargets.reduce((t, w) => t + shortOf(w), 0);
+  const mainNeed = devWallet ? need(devWallet) : 0; // dev's own create+devbuy+tip need
+  const mainShort = Math.max(0, mainNeed + totalToAdd - mainBal); // does Main cover its role + funding everyone
   const shortMain = devWallet ? shortId(devWallet.publicKey || devWallet.id) : "—";
 
   async function fundAll() {
     if (!import.meta.env.DEV || !live || !devWallet) return; // live-only; excluded from public bundle
     setErr("");
-    if (!fundTargets.length) { setErr("Set a Fund SOL amount (e.g. 0.02) on the wallets you want to fund first."); return; }
+    if (!fundTargets.length) { setErr("No wallets need funding — draw some buys/rotations first."); return; }
     setBusy(true);
     try {
       const transfers = fundTargets
-        .map((w) => ({ toId: w.id, sol: Math.max(0, w.fundingSol - (backend.balances.get(w.id)?.sol ?? 0)) }))
+        .map((w) => ({ toId: w.id, sol: shortOf(w) }))
         .filter((t) => t.sol > 0.0005);
-      if (!transfers.length) { setErr("All wallets already at their target."); return; }
+      if (!transfers.length) { setErr("All wallets already funded for this launch. ✓"); return; }
       const { apiLive } = await import("@/lib/apiLive");
       const r = await apiLive.fund(devWallet.id, transfers);
       backend.refresh();
       setErr(r.results.some((x) => x.error) ? `Funded ${r.funded}/${transfers.length} — some failed.` : "");
     } catch (e) { setErr(e instanceof Error ? e.message : "fund failed"); } finally { setBusy(false); }
+  }
+  async function recoverAll() {
+    if (!import.meta.env.DEV || !live || !devWallet) return;
+    if (!confirm("Recover everything to Main? This SELLS every token bag in the other wallets and sweeps all their SOL back to Main.")) return;
+    setErr("");
+    setBusy(true);
+    try {
+      const { apiLive } = await import("@/lib/apiLive");
+      const r = await apiLive.recover(devWallet.id);
+      backend.refresh();
+      const failed = r.rows.filter((x) => x.error).length;
+      setErr(`Recovered +${r.totalSwept.toFixed(3)}◎ to Main (sold ${r.bagsSold} bags)${failed ? ` · ${failed} wallet(s) errored` : ""}. Main: ${r.mainBefore.toFixed(3)} → ${r.mainAfter.toFixed(3)}◎`);
+    } catch (e) { setErr(e instanceof Error ? e.message : "recover failed"); } finally { setBusy(false); }
   }
   async function downloadWallets() {
     if (!import.meta.env.DEV) return; // live-only; excluded from public bundle
@@ -140,11 +163,19 @@ export function WalletsButton({
                 <span className="wrow-addr">{shortMain}</span>
                 <button className="icon-btn xs" title="Copy address" onClick={() => navigator.clipboard?.writeText(devWallet.publicKey || devWallet.id).catch(() => {})}><Copy size={10} /></button>
                 <button className="icon-btn xs" title="Download wallet backup (.json)" onClick={downloadWallets}><Download size={11} /></button>
-                <span className="wpop-fund-count">funded {fundedCount}/{fundTargets.length}</span>
+                <span className="wpop-fund-count" style={totalToAdd > 0.0005 ? { color: "#9a7b34" } : { color: "#25a06a" }}>
+                  {fundedCount}/{fundTargets.length} ready{totalToAdd > 0.0005 ? ` · +${totalToAdd.toFixed(3)}◎ to add` : " ✓"}
+                </span>
               </div>
-              <button className="btn btn-sm btn-gold" disabled={busy} title="Send SOL from Main to top every wallet up to its Fund SOL target" onClick={fundAll}>
-                {busy ? "Funding…" : `Fund all wallets${fundTargets.length ? ` (${fundTargets.length})` : ""}`}
-              </button>
+              <div className="row" style={{ gap: 6 }}>
+                <button className="btn btn-sm btn-gold" style={{ flex: 1 }} disabled={busy || totalToAdd <= 0.0005} title="Send SOL from Main to top every wallet up to its launch need" onClick={fundAll}>
+                  {busy ? "Funding…" : totalToAdd > 0.0005 ? `Fund all → ${totalToAdd.toFixed(3)}◎` : "All wallets funded ✓"}
+                </button>
+                <button className="btn btn-sm btn-ghost" disabled={busy} title="Sell every token bag + sweep all SOL from the other wallets back to Main" onClick={recoverAll}>
+                  {busy ? "…" : "Recover → Main"}
+                </button>
+              </div>
+              {mainShort > 0.0005 && <div className="wpop-err">⚠ Main needs ~{(mainNeed + totalToAdd).toFixed(3)}◎ total (its launch role + funding the others) — has {mainBal.toFixed(3)}. Top up Main first.</div>}
             </div>
           )}
           {err && <div className="wpop-err">{err}</div>}
@@ -152,7 +183,7 @@ export function WalletsButton({
           <div className="wpop-list">
             {graph.wallets.length === 0 && <div className="wpop-empty">No wallets yet — Create one, or paste a key and Add.</div>}
             {graph.wallets.map((w) => (
-              <WalletRow key={w.id} w={w} ledger={ledgers.get(w.id)} real={live ? backend.balances.get(w.id) : undefined} live={live} update={update} onRemove={() => remove(w.id)} />
+              <WalletRow key={w.id} w={w} ledger={ledgers.get(w.id)} real={live ? backend.balances.get(w.id) : undefined} live={live} need={need(w)} isMain={!!devWallet && w.id === devWallet.id} update={update} onRemove={() => remove(w.id)} />
             ))}
           </div>
         </div>
@@ -162,18 +193,22 @@ export function WalletsButton({
 }
 
 function WalletRow({
-  w, ledger, real, live, update, onRemove,
+  w, ledger, real, live, need, isMain, update, onRemove,
 }: {
   w: GraphWallet;
   ledger?: WalletLedger;
   real?: RealBalance;
   live: boolean;
+  need: number;        // live launch need for this wallet (matches the dry-run)
+  isMain: boolean;     // the dev/main wallet — it funds the others
   update: (fn: (draft: FlowGraph) => void) => void;
   onRemove: () => void;
 }) {
   const rem = ledger ? remainingPct(ledger) : 0;
   const addr = w.publicKey || w.id;
   const bal = live ? real?.sol ?? 0 : ledger?.cashSol ?? w.fundingSol;
+  const short = Math.max(0, need - bal);
+  const ready = short <= 0.0005;
   function patch(fn: (x: GraphWallet) => void) { update((d) => { const x = d.wallets.find((y) => y.id === w.id); if (x) fn(x); }); }
 
   return (
@@ -186,10 +221,17 @@ function WalletRow({
         <span className="wrow-addr">{shortId(addr)}</span>
         <button className="icon-btn xs" title="Copy" onClick={() => navigator.clipboard?.writeText(addr)}><Copy size={10} /></button>
       </div>
-      <input className="field wrow-fund" type="number" step="0.1" title="Fund (SOL) — auto-filled from this wallet's buys" value={w.fundingSol}
-        onChange={(e) => patch((x) => { x.fundingSol = Number(e.target.value) || 0; })} />
+      {/* live funding status — needs N, has the balance, ready or +X to add. Auto-tracked. */}
+      {live ? (
+        <span className="wrow-fund-status" style={{ fontSize: 11, fontWeight: 700, minWidth: 96, textAlign: "right", color: ready ? "#25a06a" : "#c2410c" }}
+          title={`Needs ${need.toFixed(3)} SOL for this launch · has ${bal.toFixed(3)}`}>
+          {ready ? "✓ ready" : `+${short.toFixed(3)} to add`}
+        </span>
+      ) : (
+        <span className="wrow-fund-status" style={{ fontSize: 11, color: "#888", minWidth: 96, textAlign: "right" }}>need {need.toFixed(3)}</span>
+      )}
       <span className="wrow-bal">{bal.toFixed(3)} SOL{live ? "" : ` · ${rem.toFixed(0)}%`}</span>
-      <button className="icon-btn xs danger" title="Remove" onClick={onRemove}><Trash2 size={12} /></button>
+      <button className="icon-btn xs danger" title="Remove" onClick={onRemove} disabled={isMain && live}>{<Trash2 size={12} />}</button>
     </div>
   );
 }

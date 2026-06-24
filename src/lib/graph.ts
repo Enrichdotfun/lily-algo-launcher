@@ -15,6 +15,7 @@ import {
   type TapeAction,
   type Wallet,
 } from "@/lib/choreography";
+import type { FeeSchedule } from "@/lib/pumpFees";
 
 export type EdgeKind = "buy" | "rotate";
 
@@ -47,6 +48,7 @@ export type GraphWallet = Wallet & {
   x: number;
   y: number;
   publicKey?: string;
+  fundingManual?: boolean; // user hand-edited Fund SOL → auto-fill must not clobber it
 };
 
 // mirror the engine (server/engine/launch.ts)
@@ -131,6 +133,29 @@ export function walletLabels(graph: FlowGraph): Map<string, string> {
 
 export function edgeLabel(e: GraphEdge): string {
   return e.kind === "buy" ? `buy ${e.sol} SOL` : "rotate"; // rotate is always instant 100% — no config
+}
+
+/** Edge ids on the MAIN buy spine — the buy chain descending from Launch via each
+ *  node's single buy-out, never through a rotate. ONLY these edges may be Jito-bundled:
+ *  a bundle lands atomically in one slot (≤5 tx), and a sub-branch off a rotate runs as
+ *  its own step, so it can't share that slot. Used by validate (block off-spine bundles)
+ *  and the canvas (color the spine's bundle list). */
+export function spineEdgeIds(graph: FlowGraph): Set<string> {
+  const buyFrom = new Map<string, GraphEdge>();
+  for (const e of [...graph.edges].sort((a, b) => a.order - b.order)) {
+    if (e.kind === "buy" && !buyFrom.has(e.source)) buyFrom.set(e.source, e);
+  }
+  const ids = new Set<string>();
+  const seen = new Set<string>([LAUNCH_NODE_ID]);
+  let cur: string | undefined = LAUNCH_NODE_ID;
+  while (cur !== undefined) {
+    const e = buyFrom.get(cur);
+    if (!e || seen.has(e.target)) break;
+    ids.add(e.id);
+    seen.add(e.target);
+    cur = e.target;
+  }
+  return ids;
 }
 
 const ROTATE_GAP_MS = 2000; // rotate fires this long after its source bought (instant sell→buy, no config)
@@ -232,8 +257,8 @@ function toAction(e: GraphEdge): Action {
   return { id: e.id, kind: "rotate", walletId: e.source, toWalletId: e.target, sellPct: e.sellPct };
 }
 
-export function runGraph(graph: FlowGraph): SimResult {
-  return simulate(graphToChoreography(graph));
+export function runGraph(graph: FlowGraph, feeSchedule: FeeSchedule | null = null): SimResult {
+  return simulate(graphToChoreography(graph), feeSchedule);
 }
 
 const fin = (v: unknown, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
@@ -249,7 +274,7 @@ export function normalizeLoadedGraph(raw: unknown, liveSolUsd: number): FlowGrap
   const wallets: GraphWallet[] = (Array.isArray(p.wallets) ? p.wallets : []).flatMap((w: any) => {
     if (!w || typeof w.id !== "string" || wIds.has(w.id)) return [];
     wIds.add(w.id);
-    return [{ id: w.id, label: str(w.label, "Wallet"), group: str(w.group, "core"), fundingSol: fin(w.fundingSol), enabled: w.enabled !== false, x: fin(w.x), y: fin(w.y), publicKey: typeof w.publicKey === "string" ? w.publicKey : undefined }];
+    return [{ id: w.id, label: str(w.label, "Wallet"), group: str(w.group, "core"), fundingSol: fin(w.fundingSol), enabled: w.enabled !== false, x: fin(w.x), y: fin(w.y), publicKey: typeof w.publicKey === "string" ? w.publicKey : undefined, fundingManual: w.fundingManual === true }];
   });
   const eIds = new Set<string>();
   const edges: GraphEdge[] = (Array.isArray(p.edges) ? p.edges : []).flatMap((e: any, i: number) => {
